@@ -93,6 +93,9 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.new == 'true'
+    strategy:
+      matrix:
+        runtime: [win-x64]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -101,23 +104,59 @@ jobs:
           token: ${{ secrets.GH_PAT }}
           ref: ${{ needs.check.outputs.tag }}
 
+      - name: Determine release channel
+        id: channel
+        shell: bash
+        run: |
+          TAG="${{ needs.check.outputs.tag }}"
+          if echo "$TAG" | grep -qiE '\b(beta|alpha|rc|preview)\b'; then
+            echo "name=${{ matrix.runtime }}-beta" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${{ matrix.runtime }}-stable" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
 
-      - name: Install dependencies
+      - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Build Windows version
+      - name: Build Flutter Windows (${{ matrix.runtime }})
         run: flutter build windows
 
-      - name: Upload artifacts
+      - name: Install Velopack
+        run: dotnet tool update -g vpk
+
+      - name: Find main executable
+        id: find_exe
+        shell: bash
+        run: |
+          # Discover the main exe name from the built output
+          EXE=$(ls build/windows/${{ matrix.runtime }}/runner/Release/*.exe 2>/dev/null | head -1 | xargs basename)
+          echo "name=$EXE" >> "$GITHUB_OUTPUT"
+          echo "Found executable: $EXE"
+
+      - name: Pack with Velopack
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.check.outputs.tag }}" -replace '^v'
+          vpk pack `
+            --packId "com.safelyclickme.app" `
+            --packVersion $ver `
+            --packDir "build\windows\${{ matrix.runtime }}\runner\Release" `
+            --mainExe "${{ steps.find_exe.outputs.name }}" `
+            --outputDir "packaged" `
+            --channel "${{ steps.channel.outputs.name }}" `
+            --runtime "${{ matrix.runtime }}" `
+            --packTitle "SafelyClickMe"
+
+      - name: Upload Velopack packages
         uses: actions/upload-artifact@v5
         with:
-          name: SafelyClickMe-${{ needs.check.outputs.tag }}-windows
-          path: |
-            build\windows\runner\Release\
+          name: SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}
+          path: packaged\*
 
       - name: Create release in this repo
         uses: softprops/action-gh-release@v2
@@ -125,8 +164,7 @@ jobs:
           tag_name: ${{ needs.check.outputs.tag }}
           name: ${{ needs.check.outputs.name || needs.check.outputs.tag }}
           body: ${{ needs.check.outputs.body }}
-          files: |
-            build\windows\runner\Release\**
+          files: packaged\**
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/checkout@v5

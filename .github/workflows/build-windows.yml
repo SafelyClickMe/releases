@@ -94,9 +94,13 @@ jobs:
     needs: check
     if: needs.check.outputs.new == 'true'
     strategy:
+      fail-fast: false
       matrix:
-        runtime: [win-x64]
-    runs-on: windows-latest
+        include:
+          - runtime: win-x64
+            runner: windows-latest
+            pack_dir: build\windows\x64\runner\Release
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -123,7 +127,7 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Build Flutter Windows (${{ matrix.runtime }})
+      - name: Build Flutter
         run: flutter build windows
 
       - name: Install Velopack
@@ -133,8 +137,7 @@ jobs:
         id: find_exe
         shell: bash
         run: |
-          # Discover the main exe name from the built output
-          EXE=$(ls build/windows/${{ matrix.runtime }}/runner/Release/*.exe 2>/dev/null | head -1 | xargs basename)
+          EXE=$(ls "${{ matrix.pack_dir }}"/*.exe 2>/dev/null | head -1 | xargs basename)
           echo "name=$EXE" >> "$GITHUB_OUTPUT"
           echo "Found executable: $EXE"
 
@@ -145,7 +148,7 @@ jobs:
           vpk pack `
             --packId "com.safelyclickme.app" `
             --packVersion $ver `
-            --packDir "build\windows\${{ matrix.runtime }}\runner\Release" `
+            --packDir "${{ matrix.pack_dir }}" `
             --mainExe "${{ steps.find_exe.outputs.name }}" `
             --outputDir "packaged" `
             --channel "${{ steps.channel.outputs.name }}" `
@@ -158,13 +161,31 @@ jobs:
           name: SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}
           path: packaged\*
 
+  release:
+    needs: [check, build]
+    if: always() && needs.check.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all Velopack packages
+        uses: actions/download-artifact@v5
+        with:
+          pattern: SafelyClickMe-*-${{ needs.check.outputs.tag }}
+          merge-multiple: false
+
+      - name: List downloaded packages
+        run: |
+          echo "=== Downloaded artifacts ==="
+          ls -la
+          find . -name "*.*" -type f | sort
+
       - name: Create release in this repo
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.check.outputs.tag }}
           name: ${{ needs.check.outputs.name || needs.check.outputs.tag }}
           body: ${{ needs.check.outputs.body }}
-          files: packaged\**
+          files: |
+            **/*
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/checkout@v5

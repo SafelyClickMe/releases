@@ -24,33 +24,70 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Validate GH_PAT
+        run: |
+          if [ -z "${{ secrets.GH_PAT }}" ]; then
+            echo "::error::GH_PAT secret is not set. Go to Settings -> Secrets and variables -> Actions and add a PAT with repo scope."
+            exit 1
+          fi
+          echo "GH_PAT secret is configured"
+
+      - name: Test access to source repo
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh repo view "${{ env.SOURCE_REPO }}" --json nameWithOwner --jq '.nameWithOwner' || {
+            echo "::error::Cannot access ${{ env.SOURCE_REPO }}. Check that GH_PAT has repo scope and access to that repo."
+            exit 1
+          }
+
+      - name: List recent releases
+        id: list
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          echo "=== All releases ==="
+          gh release list --repo "${{ env.SOURCE_REPO }}" --limit 5 --json tagName,isPrerelease,isDraft,createdAt --jq '.' || echo "(no releases)"
+          echo "=== Latest non-draft release ==="
+          gh release list --repo "${{ env.SOURCE_REPO }}" --limit 5 --json tagName,isDraft --jq '.[] | select(.isDraft == false) | .tagName' | head -1
+
       - name: Check for new release
         id: check
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           LAST=$(cat last_processed.txt 2>/dev/null || echo "")
-          echo "last=$LAST"
+          echo "DEBUG: last_processed content='$LAST'"
 
-          LATEST=$(gh release view --repo "${{ env.SOURCE_REPO }}" --json tagName,name,body --jq '.tagName' 2>/dev/null || echo "")
-          echo "latest=$LATEST"
+          LATEST=$(gh release view --repo "${{ env.SOURCE_REPO }}" --json tagName,name,body --jq '.tagName')
+          GH_EXIT=$?
+          echo "DEBUG: gh release view exit code=$GH_EXIT"
+          echo "DEBUG: latest release tag='$LATEST'"
 
-          if [ -z "$LATEST" ]; then
+          if [ $GH_EXIT -ne 0 ] || [ -z "$LATEST" ]; then
+            echo "::warning::No releases found in ${{ env.SOURCE_REPO }} or gh command failed"
             echo "new=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          echo "Comparing: latest='$LATEST' vs last='$LAST'"
           if [ "$LATEST" != "$LAST" ]; then
             echo "new=true" >> "$GITHUB_OUTPUT"
             echo "tag=$LATEST" >> "$GITHUB_OUTPUT"
-            gh release view "$LATEST" --repo "${{ env.SOURCE_REPO }}" --json tagName,name,body --jq '.name' > /tmp/name.txt 2>/dev/null || echo "$LATEST" > /tmp/name.txt
-            gh release view "$LATEST" --repo "${{ env.SOURCE_REPO }}" --json tagName,name,body --jq '.body' > /tmp/body.txt 2>/dev/null || echo "" > /tmp/body.txt
-            echo "name=$(cat /tmp/name.txt)" >> "$GITHUB_OUTPUT"
-            echo "body<<BODYEOF" >> "$GITHUB_OUTPUT"
-            cat /tmp/body.txt >> "$GITHUB_OUTPUT"
-            echo "BODYEOF" >> "$GITHUB_OUTPUT"
+
+            NAME=$(gh release view "$LATEST" --repo "${{ env.SOURCE_REPO }}" --json name --jq '.name')
+            echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+            {
+              echo "body<<BODYEOF"
+              gh release view "$LATEST" --repo "${{ env.SOURCE_REPO }}" --json body --jq '.body'
+              echo "BODYEOF"
+            } >> "$GITHUB_OUTPUT"
+
+            echo "DEBUG: new=true, tag=$LATEST, name=$NAME"
           else
             echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "DEBUG: No new release (latest=$LATEST matches last=$LAST)"
           fi
 
   build:

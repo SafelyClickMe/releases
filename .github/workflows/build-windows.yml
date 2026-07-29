@@ -99,7 +99,13 @@ jobs:
         include:
           - runtime: win-x64
             runner: windows-latest
-            pack_dir: build\windows\x64\runner\Release
+            type: desktop
+          - runtime: web-chrome
+            runner: ubuntu-latest
+            type: web
+          - runtime: web-firefox
+            runner: ubuntu-latest
+            type: web
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -127,39 +133,57 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Build Flutter
+      - name: Build Flutter Windows
+        if: matrix.type == 'desktop'
         run: flutter build windows
 
+      - name: Build Flutter Web
+        if: matrix.type == 'web'
+        run: flutter build web --release --no-web-resources-cdn --dart-define=FLUTTER_WEB_RENDERER=html
+
       - name: Install Velopack
+        if: matrix.type == 'desktop'
         run: dotnet tool update -g vpk
 
       - name: Find main executable
+        if: matrix.type == 'desktop'
         id: find_exe
         shell: bash
         run: |
-          EXE=$(ls "${{ matrix.pack_dir }}"/*.exe 2>/dev/null | head -1 | xargs basename)
+          EXE=$(ls build/windows/x64/runner/Release/*.exe 2>/dev/null | head -1 | xargs basename)
           echo "name=$EXE" >> "$GITHUB_OUTPUT"
           echo "Found executable: $EXE"
 
-      - name: Pack with Velopack
+      - name: Pack with Velopack (desktop)
+        if: matrix.type == 'desktop'
         shell: pwsh
         run: |
           $ver = "${{ needs.check.outputs.tag }}" -replace '^v'
           vpk pack `
             --packId "com.safelyclickme.app" `
             --packVersion $ver `
-            --packDir "${{ matrix.pack_dir }}" `
+            --packDir "build\windows\x64\runner\Release" `
             --mainExe "${{ steps.find_exe.outputs.name }}" `
             --outputDir "packaged" `
             --channel "${{ steps.channel.outputs.name }}" `
-            --runtime "${{ matrix.runtime }}" `
+            --runtime "win-x64" `
             --packTitle "SafelyClickMe"
 
-      - name: Upload Velopack packages
+      - name: Zip web build
+        if: matrix.type == 'web'
+        shell: bash
+        run: |
+          cd build/web
+          zip -r ../../SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}.zip .
+          cd ../..
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v5
         with:
           name: SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}
-          path: packaged\*
+          path: |
+            packaged\*
+            SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}.zip
 
   release:
     needs: [check, build]

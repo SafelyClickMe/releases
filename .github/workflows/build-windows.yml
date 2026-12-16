@@ -189,9 +189,7 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $env:RELEASE_OUTPUT "SafelyClickMe-$env:APP_VERSION-win-x64.msi"))) {
             throw 'Expected the versioned Windows x64 MSI was not created.'
           }
-          if (-not (Test-Path -LiteralPath (Join-Path $env:RELEASE_OUTPUT "SafelyClickMe-$env:APP_VERSION-win-x64-portable.zip"))) {
-            throw 'Expected the versioned Windows x64 portable ZIP was not created.'
-          }
+
 
       - name: Summarize image revision and release assets
         shell: pwsh

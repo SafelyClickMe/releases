@@ -58,6 +58,28 @@ jobs:
             echo "release_name=$name"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Verify private source repository access
+        shell: bash
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [[ -z "$GH_PAT" ]]; then
+            echo "::error::GH_PAT is missing. Add it under SafelyClickMe/releases Settings > Secrets and variables > Actions. It must be a fine-grained token with Contents: read access to safelyclickme-app and safelyclickme-image-local."
+            exit 1
+          fi
+
+          for repo in SafelyClickMe/safelyclickme-app SafelyClickMe/safelyclickme-image-local; do
+            status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              --header 'Accept: application/vnd.github+json' \
+              --header "Authorization: Bearer $GH_PAT" \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/$repo")
+            if [[ "$status" != "200" ]]; then
+              echo "::error::GH_PAT cannot read $repo (GitHub returned HTTP $status). Check its repository selection, Contents: read permission, expiration, and any pending organization approval. Private repositories return 404 when the token cannot access them."
+              exit 1
+            fi
+          done
+
       - name: Check out dedicated local sandbox image source
         uses: actions/checkout@v5
         with:

@@ -1,227 +1,219 @@
-name: Build Windows Release
+name: Build and publish Windows release
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'
+  repository_dispatch:
+    types: [safelyclickme_release]
   workflow_dispatch:
-  push:
-    branches: [main]
+    inputs:
+      tag:
+        description: Source app release tag, such as v1.0.0
+        required: true
+        type: string
+      release_name:
+        description: Release title (defaults to the tag)
+        required: false
+        type: string
 
 permissions:
   contents: write
 
-env:
-  SOURCE_REPO: SafelyClickMe/safelyclickme-app
+concurrency:
+  group: safelyclickme-release-${{ github.event.client_payload.tag || inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
-  check:
+  prepare-sandbox-image:
+    name: Prepare shared sandbox image
     runs-on: ubuntu-latest
     outputs:
-      new: ${{ steps.check.outputs.new }}
-      tag: ${{ steps.check.outputs.tag }}
-      name: ${{ steps.check.outputs.name }}
-      body: ${{ steps.check.outputs.body }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      release_name: ${{ steps.release.outputs.release_name }}
+      image_commit: ${{ steps.image-revision.outputs.commit }}
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Validate GH_PAT
-        run: |
-          if [ -z "${{ secrets.GH_PAT }}" ]; then
-            echo "::error::GH_PAT secret is not set. Go to Settings -> Secrets and variables -> Actions and add a PAT with repo scope."
-            exit 1
-          fi
-          echo "GH_PAT secret is configured"
-
-      - name: Test access to source repo
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          gh repo view "${{ env.SOURCE_REPO }}" --json nameWithOwner --jq '.nameWithOwner' || {
-            echo "::error::Cannot access ${{ env.SOURCE_REPO }}. Check that GH_PAT has repo scope and access to that repo."
-            exit 1
-          }
-
-      - name: List recent releases
-        id: list
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          echo "=== All releases ==="
-          gh release list --repo "${{ env.SOURCE_REPO }}" --limit 5 --json tagName,isPrerelease,isDraft,createdAt --jq '.' || echo "(no releases)"
-          echo "=== Latest non-draft release ==="
-          gh release list --repo "${{ env.SOURCE_REPO }}" --limit 5 --json tagName,isDraft --jq '.[] | select(.isDraft == false) | .tagName' | head -1
-
-      - name: Check for new release
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          LAST=$(cat last_processed.txt 2>/dev/null || echo "")
-          echo "DEBUG: last_processed content='$LAST'"
-
-          LATEST=$(gh release view --repo "${{ env.SOURCE_REPO }}" --json tagName,name,body --jq '.tagName')
-          GH_EXIT=$?
-          echo "DEBUG: gh release view exit code=$GH_EXIT"
-          echo "DEBUG: latest release tag='$LATEST'"
-
-          if [ $GH_EXIT -ne 0 ] || [ -z "$LATEST" ]; then
-            echo "::warning::No releases found in ${{ env.SOURCE_REPO }} or gh command failed"
-            echo "new=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Comparing: latest='$LATEST' vs last='$LAST'"
-          if [ "$LATEST" != "$LAST" ]; then
-            echo "new=true" >> "$GITHUB_OUTPUT"
-            echo "tag=$LATEST" >> "$GITHUB_OUTPUT"
-
-            NAME=$(gh release view "$LATEST" --repo "${{ env.SOURCE_REPO }}" --json name --jq '.name')
-            echo "name=$NAME" >> "$GITHUB_OUTPUT"
-
-            {
-              echo "body<<BODYEOF"
-              gh release view "$LATEST" --repo "${{ env.SOURCE_REPO }}" --json body --jq '.body'
-              echo "BODYEOF"
-            } >> "$GITHUB_OUTPUT"
-
-            echo "DEBUG: new=true, tag=$LATEST, name=$NAME"
-          else
-            echo "new=false" >> "$GITHUB_OUTPUT"
-            echo "DEBUG: No new release (latest=$LATEST matches last=$LAST)"
-          fi
-
-  build:
-    needs: check
-    if: needs.check.outputs.new == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runtime: win-x64
-            runner: windows-latest
-            type: desktop
-          - runtime: web-chrome
-            runner: ubuntu-latest
-            type: web
-          - runtime: web-firefox
-            runner: ubuntu-latest
-            type: web
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          repository: ${{ env.SOURCE_REPO }}
-          token: ${{ secrets.GH_PAT }}
-          ref: ${{ needs.check.outputs.tag }}
-
-      - name: Determine release channel
-        id: channel
+      - name: Resolve source release
+        id: release
         shell: bash
+        env:
+          EVENT_TAG: ${{ github.event.client_payload.tag }}
+          EVENT_NAME: ${{ github.event.client_payload.name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_NAME: ${{ inputs.release_name }}
         run: |
-          TAG="${{ needs.check.outputs.tag }}"
-          if echo "$TAG" | grep -qiE '\b(beta|alpha|rc|preview)\b'; then
-            echo "name=${{ matrix.runtime }}-beta" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=${{ matrix.runtime }}-stable" >> "$GITHUB_OUTPUT"
+          tag="${EVENT_TAG:-$INPUT_TAG}"
+          name="${EVENT_NAME:-$INPUT_NAME}"
+          if [[ -z "$tag" ]]; then
+            echo "No source release tag was supplied." >&2
+            exit 1
           fi
+          version="${tag#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '$tag' must use a stable vMAJOR.MINOR.PATCH format." >&2
+            exit 1
+          fi
+          if [[ -z "$name" ]]; then name="$tag"; fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "release_name=$name"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Setup Flutter
+      - name: Check out dedicated local sandbox image source
+        uses: actions/checkout@v5
+        with:
+          repository: SafelyClickMe/safelyclickme-image-local
+          token: ${{ secrets.GH_PAT }}
+          path: image-source
+          persist-credentials: false
+
+      - name: Record sandbox image source revision
+        id: image-revision
+        shell: bash
+        working-directory: image-source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build Linux AMD64 OCI image archive
+        shell: bash
+        working-directory: image-source
+        run: |
+          docker build --platform linux/amd64 \
+            --tag localhost/xfce-kiosk-sandbox:latest \
+            --file Dockerfile \
+            .
+          mkdir -p .local-cache/local-sandbox
+          docker save \
+            --output .local-cache/local-sandbox/safelyclickme-sandbox-image.tar \
+            localhost/xfce-kiosk-sandbox:latest
+
+      - name: Confirm shared image archive exists
+        shell: bash
+        working-directory: image-source
+        run: test -s .local-cache/local-sandbox/safelyclickme-sandbox-image.tar
+
+      - name: Upload sandbox image for Windows build
+        uses: actions/upload-artifact@v5
+        with:
+          name: sandbox-image-${{ steps.release.outputs.tag }}-${{ steps.image-revision.outputs.commit }}
+          path: image-source/.local-cache/local-sandbox/safelyclickme-sandbox-image.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  build-windows:
+    name: Build, package, and publish Windows x64
+    needs: prepare-sandbox-image
+    runs-on: windows-latest
+    env:
+      APP_SOURCE: ${{ github.workspace }}\source
+      RELEASE_OUTPUT: ${{ github.workspace }}\publish
+      APP_VERSION: ${{ needs.prepare-sandbox-image.outputs.version }}
+      RELEASE_TAG: ${{ needs.prepare-sandbox-image.outputs.tag }}
+      RELEASE_NAME: ${{ needs.prepare-sandbox-image.outputs.release_name }}
+      SANDBOX_IMAGE_COMMIT: ${{ needs.prepare-sandbox-image.outputs.image_commit }}
+    steps:
+      - name: Check out app source at release tag
+        uses: actions/checkout@v5
+        with:
+          repository: SafelyClickMe/safelyclickme-app
+          ref: ${{ needs.prepare-sandbox-image.outputs.tag }}
+          token: ${{ secrets.GH_PAT }}
+          path: source
+          persist-credentials: false
+
+      - name: Download prebuilt sandbox image
+        uses: actions/download-artifact@v5
+        with:
+          name: sandbox-image-${{ needs.prepare-sandbox-image.outputs.tag }}-${{ needs.prepare-sandbox-image.outputs.image_commit }}
+          path: source/.local-cache/local-sandbox
+
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
 
-      - name: Install Flutter dependencies
-        run: flutter pub get
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
-      - name: Build Flutter Windows
-        if: matrix.type == 'desktop'
-        run: flutter build windows
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
 
-      - name: Build Flutter Web
-        if: matrix.type == 'web'
-        run: flutter build web --release --no-web-resources-cdn --dart-define=FLUTTER_WEB_RENDERER=html
-
-      - name: Install Velopack
-        if: matrix.type == 'desktop'
-        run: dotnet tool update -g vpk
-
-      - name: Find main executable
-        if: matrix.type == 'desktop'
-        id: find_exe
-        shell: bash
-        run: |
-          EXE=$(ls build/windows/x64/runner/Release/*.exe 2>/dev/null | head -1 | xargs basename)
-          echo "name=$EXE" >> "$GITHUB_OUTPUT"
-          echo "Found executable: $EXE"
-
-      - name: Pack with Velopack (desktop)
-        if: matrix.type == 'desktop'
+      - name: Install Velopack CLI
         shell: pwsh
         run: |
-          $ver = "${{ needs.check.outputs.tag }}" -replace '^v'
-          vpk pack `
-            --packId "com.safelyclickme.app" `
-            --packVersion $ver `
-            --packDir "build\windows\x64\runner\Release" `
-            --mainExe "${{ steps.find_exe.outputs.name }}" `
-            --outputDir "packaged" `
-            --channel "${{ steps.channel.outputs.name }}" `
-            --runtime "win-x64" `
-            --packTitle "SafelyClickMe"
+          dotnet tool install --global vpk --version 1.2.161
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Zip web build
-        if: matrix.type == 'web'
-        shell: bash
+      - name: Get Flutter dependencies
+        working-directory: source
+        run: flutter pub get
+
+      - name: Build Windows release and packages
+        shell: pwsh
         run: |
-          cd build/web
-          zip -r ../../SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}.zip .
-          cd ../..
+          New-Item -ItemType Directory -Force -Path $env:RELEASE_OUTPUT | Out-Null
+          & "$env:APP_SOURCE\build_release.ps1" `
+            -Version $env:APP_VERSION `
+            -Channel stable `
+            -OutputDir $env:RELEASE_OUTPUT
+          if ($LASTEXITCODE -ne 0) { throw "build_release.ps1 failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:RELEASE_OUTPUT "SafelyClickMe-$env:APP_VERSION-win-x64.exe"))) {
+            throw 'Expected the versioned Windows x64 EXE was not created.'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:RELEASE_OUTPUT "SafelyClickMe-$env:APP_VERSION-win-x64.msi"))) {
+            throw 'Expected the versioned Windows x64 MSI was not created.'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:RELEASE_OUTPUT "SafelyClickMe-$env:APP_VERSION-win-x64-portable.zip"))) {
+            throw 'Expected the versioned Windows x64 portable ZIP was not created.'
+          }
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v5
-        with:
-          name: SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}
-          path: |
-            packaged\*
-            SafelyClickMe-${{ steps.channel.outputs.name }}-${{ needs.check.outputs.tag }}.zip
-
-  release:
-    needs: [check, build]
-    if: always() && needs.check.outputs.new == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all Velopack packages
-        uses: actions/download-artifact@v5
-        with:
-          pattern: SafelyClickMe-*-${{ needs.check.outputs.tag }}
-          merge-multiple: false
-
-      - name: List downloaded packages
+      - name: Summarize image revision and release assets
+        shell: pwsh
         run: |
-          echo "=== Downloaded artifacts ==="
-          ls -la
-          find . -name "*.*" -type f | sort
+          "Sandbox image source commit: $env:SANDBOX_IMAGE_COMMIT" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-ChildItem -LiteralPath $env:RELEASE_OUTPUT -File |
+            Where-Object { $_.Name -like "SafelyClickMe-$env:APP_VERSION-win-x64*" } |
+            ForEach-Object { "- $($_.Name)" } |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Create release in this repo
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.check.outputs.tag }}
-          name: ${{ needs.check.outputs.name || needs.check.outputs.tag }}
-          body: ${{ needs.check.outputs.body }}
-          files: |
-            **/*
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: actions/checkout@v5
-        with:
-          path: self
-
-      - name: Update last_processed.txt
+      - name: Read source release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          echo "${{ needs.check.outputs.tag }}" > self/last_processed.txt
-          cd self
-          git config user.name "github-actions"
-          git config user.email "actions@github.com"
-          git add last_processed.txt
-          git diff --cached --quiet || git commit -m "Update last processed tag to ${{ needs.check.outputs.tag }}"
-          git push
+          $releaseNotes = gh release view $env:RELEASE_TAG `
+            --repo SafelyClickMe/safelyclickme-app `
+            --json body `
+            --jq .body
+          if ($LASTEXITCODE -ne 0) { throw "Could not read source release notes (exit code $LASTEXITCODE)" }
+          Set-Content -LiteralPath release-notes.md -Value $releaseNotes -Encoding utf8
+
+      - name: Publish Velopack release assets
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          vpk upload github `
+            --repoUrl https://github.com/SafelyClickMe/releases `
+            --publish `
+            --channel stable `
+            --releaseName $env:RELEASE_NAME `
+            --tag $env:RELEASE_TAG `
+            --outputDir $env:RELEASE_OUTPUT `
+            --token $env:GITHUB_TOKEN
+          if ($LASTEXITCODE -ne 0) { throw "vpk upload failed with exit code $LASTEXITCODE" }
+
+      - name: Apply source release title and notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit $env:RELEASE_TAG `
+            --repo SafelyClickMe/releases `
+            --title $env:RELEASE_NAME `
+            --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw "Could not set release title and notes (exit code $LASTEXITCODE)" }

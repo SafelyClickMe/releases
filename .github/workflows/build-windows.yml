@@ -223,9 +223,10 @@ jobs:
             --channel stable `
             --releaseName $env:RELEASE_NAME `
             --tag $env:RELEASE_TAG `
+            --merge `
             --outputDir $env:RELEASE_OUTPUT `
             --token $env:GITHUB_TOKEN
-          if ($LASTEXITCODE -ne 0) { throw "vpk upload failed with exit code $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "vpk upload failed with exit code $LASTEXITCODE. The workflow uses --merge to tolerate an existing release. If this persists, verify the release-repository GITHUB_TOKEN has contents: write and inspect the release state for $env:RELEASE_TAG." }
 
       - name: Apply source release title and notes
         shell: pwsh
